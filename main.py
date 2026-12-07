@@ -58,13 +58,20 @@ def main():
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
 
     if not os.path.isfile(source):
-        fail("missing source sheet: " + source)
+        fail("missing source sheet: " + source
+             + " — run build_video.py first to regenerate keyframes.jpg")
     size = os.path.getsize(source)
+    if size == 0:
+        fail("sheet is empty (0 bytes): " + source
+             + " — delete it and run build_video.py to regenerate it")
     if size > MAX_BYTES:
         fail("sheet is %d bytes, over the %d byte limit" % (size, MAX_BYTES))
 
     with open(source, "rb") as handle:
         blob = handle.read()
+    if len(blob) != size:
+        fail("short read: got %d of %d bytes from %s"
+             % (len(blob), size, source))
     dims = read_dimensions(blob)
     if dims is None:
         fail("sheet is neither a readable JPEG nor a PNG")
