@@ -1,27 +1,24 @@
 #!/usr/bin/env python3
-"""Build the Astral Age Sprint entry video (variant: Nebula Dawn).
+"""Build the Astral Age Sprint video and its keyframes sheet.
 
-Assembles the eight stills in repo/assets/still-0..7.webp into a
-49-second vertical video (1080x1920, H.264 + AAC) and the keyframes
-sheet the judge reads.
+Variant A "Nebula Dawn": a 49-second vertical pilot (1080x1920) for an
+80s New Age space magic fantasy series, built from the eight stills in
+assets/still-0..7.webp, which this script does NOT regenerate. Each still
+becomes one 7-second shot with a Ken Burns move, joined by 1-second
+crossfades (8 x 7 s - 7 x 1 s = 49 s). The soundtrack is an original
+synth pad: sine stacks over the Am - F - C - G progression plus a slow
+shimmer, generated with aevalsrc - no samples, no borrowed music.
 
-Structure of the 49 seconds: eight 7-second shots joined by 1-second
-crossfades (8*7 - 7*1 = 49). Each shot drifts slowly over its still
-(Ken Burns): the four motions cycle zoom-in, zoom-out with a pan,
-pan-right, pan-left.
+Outputs, at the repository root:
+  video.mp4    - H.264 video + AAC audio, 1080x1920, 49 s, under 100 MiB
+  keyframes.jpg - the judge's sheet, made with the brief's exact
+                 ffmpeg/ffprobe/awk commands: 8 stills at even spacing,
+                 4x2 tile, 1004x886, under 1 MiB
 
-The soundtrack is an original synth pad, synthesised from sine waves
-with ffmpeg aevalsrc — no samples. Four chords, Am-F-C-G, one per
-quarter of the video, each a three-note stack with a slow shimmer
-riding above it.
+All intermediates live in a temporary directory; no still-*.png files
+are left in the repository.
 
-The sheet is made with the brief's exact commands (ffprobe for the
-duration, awk for the sample times, ffmpeg to grab eight frames and
-tile them 4x2), run in a scratch directory so the still-*.png files
-never land in the repository.
-
-Outputs, next to this script: video.mp4, keyframes.jpg.
-Requires: ffmpeg, ffprobe, awk.
+Requires ffmpeg/ffprobe/awk on PATH. Usage: python3 build_video.py
 """
 
 import json
@@ -31,180 +28,235 @@ import subprocess
 import sys
 import tempfile
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ASSETS = os.path.join(HERE, "assets")
-
-WIDTH, HEIGHT = 1080, 1920
+WIDTH = 1080
+HEIGHT = 1920
 FPS = 30
 SHOT_SECONDS = 7.0
-FADE_SECONDS = 1.0
-SHOT_COUNT = 8
-TOTAL_SECONDS = SHOT_COUNT * SHOT_SECONDS - (SHOT_COUNT - 1) * FADE_SECONDS
+XFADE_SECONDS = 1.0
+NUM_SHOTS = 8
+TOTAL_SECONDS = NUM_SHOTS * SHOT_SECONDS - (NUM_SHOTS - 1) * XFADE_SECONDS
+CHORD_SECONDS = TOTAL_SECONDS / 4.0
 
-# Am - F - C - G, one chord per quarter of the video (Hz).
+# Ken Burns cycle, one move per shot, repeating every four shots.
+MOVES = ["zoom-in", "zoom-out-pan", "pan-right", "pan-left"]
+
+# Am - F - C - G, one chord per quarter of the video. Each chord is a
+# stack of sine partials: root, third, fifth, octave.
 CHORDS = [
-    (110.00, 130.81, 164.81),   # A minor: A2 C3 E3
-    (87.31, 110.00, 130.81),    # F major:  F2 A2 C3
-    (130.81, 164.81, 196.00),   # C major:  C3 E3 G3
-    (98.00, 123.47, 146.83),    # G major:  G2 B2 D3
+    [110.00, 130.81, 164.81, 220.00],  # Am
+    [87.31, 110.00, 130.81, 174.61],   # F
+    [130.81, 164.81, 196.00, 261.63],  # C
+    [98.00, 123.47, 146.83, 196.00],   # G
 ]
-CHORD_SECONDS = TOTAL_SECONDS / len(CHORDS)
 
-# The sheet commands, exactly as the brief writes them.
-SHEET_SCRIPT = """\
-D=$(ffprobe -v error -show_entries format=duration -of csv=p=0 video.mp4)
-for i in 0 1 2 3 4 5 6 7; do
-  T=$(awk -v i=$i -v d="$D" 'BEGIN { printf "%.3f", (i + 0.5) * d / 8 }')
-  ffmpeg -v error -y -ss "$T" -i video.mp4 -frames:v 1 \\
-    -vf "scale=248:441:force_original_aspect_ratio=decrease,pad=248:441:(ow-iw)/2:(oh-ih)/2:black" still-$i.png
-done
-ffmpeg -v error -y -i still-%d.png -vf "tile=4x2:padding=4:color=black" -frames:v 1 -q:v 3 keyframes.jpg
-"""
+MAX_VIDEO_BYTES = 100 * 1024 * 1024
+MAX_SHEET_BYTES = 1_048_576
 
 
 def run(argv, **kwargs):
+    print("+ " + " ".join(argv))
     subprocess.run(argv, check=True, **kwargs)
 
 
-def motion_for(shot):
-    """A zoompan filter for one shot; the four motions cycle."""
-    frames = int(SHOT_SECONDS * FPS)
-    centre = "(iw-iw/zoom)/2", "(ih-ih/zoom)/2"
-    kind = shot % 4
-    if kind == 0:  # slow zoom in, centred
-        zoom, x, y = "min(1+0.00085*on,1.18)", centre[0], centre[1]
-    elif kind == 1:  # slow zoom out while drifting left to right
-        zoom = "max(1.18-0.00085*on,1.0)"
-        x, y = "(iw-iw/zoom)*on/%d" % (frames - 1), centre[1]
-    elif kind == 2:  # pan right at a fixed gentle zoom
-        zoom, x, y = "1.15", "(iw-iw/zoom)*on/%d" % (frames - 1), centre[1]
-    else:  # pan left at a fixed gentle zoom
-        zoom = "1.15"
-        x, y = "(iw-iw/zoom)*(1-on/%d)" % (frames - 1), centre[1]
+def ken_burns(move, frames):
+    """Return the zoompan filter for one shot's Ken Burns move.
+
+    The still is first scaled to 2x the output size so the zoom always
+    samples real pixels. ``on`` counts output frames, 0 .. frames-1.
+    """
+    last = frames - 1
+    if move == "zoom-in":
+        zoom = "1+0.18*on/%d" % last
+        x = "(iw-iw/zoom)/2"
+        y = "(ih-ih/zoom)/2"
+    elif move == "zoom-out-pan":
+        zoom = "1.18-0.18*on/%d" % last
+        x = "(iw-iw/zoom)*on/%d" % last
+        y = "(ih-ih/zoom)/2"
+    elif move == "pan-right":
+        zoom = "1.18"
+        x = "(iw-iw/zoom)*on/%d" % last
+        y = "(ih-ih/zoom)/2"
+    elif move == "pan-left":
+        zoom = "1.18"
+        x = "(iw-iw/zoom)*(1-on/%d)" % last
+        y = "(ih-ih/zoom)/2"
+    else:
+        raise ValueError("unknown move: %r" % move)
     return (
-        "scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos,"
-        "crop=%d:%d,"
-        "zoompan=z='%s':x='%s':y='%s':d=%d:s=%dx%d:fps=%d,"
-        "format=yuv420p"
-        % (WIDTH * 2, HEIGHT * 2, WIDTH * 2, HEIGHT * 2,
-           zoom, x, y, frames, WIDTH, HEIGHT, FPS)
+        "scale=%d:%d,"
+        "zoompan=z='%s':x='%s':y='%s':d=%d:s=%dx%d:fps=%d"
+        % (WIDTH * 2, HEIGHT * 2, zoom, x, y, frames, WIDTH, HEIGHT, FPS)
     )
 
 
-def render_shots(scratch):
-    """One 7-second clip per still; returns the clip paths."""
-    clips = []
-    for i in range(SHOT_COUNT):
-        still = os.path.join(ASSETS, "still-%d.webp" % i)
-        clip = os.path.join(scratch, "shot-%d.mp4" % i)
-        run(["ffmpeg", "-v", "error", "-y",
-             "-i", still,
-             "-vf", motion_for(i),
-             "-frames:v", str(int(SHOT_SECONDS * FPS)),
-             "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-             clip])
-        clips.append(clip)
-    return clips
-
-
-def join_shots(clips, out_path):
-    """Crossfade the eight clips: 1-second fades, 49 seconds total."""
-    inputs = []
-    for clip in clips:
-        inputs += ["-i", clip]
-    graph = []
-    label = "0"
-    for step in range(1, SHOT_COUNT):
-        offset = step * (SHOT_SECONDS - FADE_SECONDS)
-        nxt = "x%d" % step
-        graph.append("[%s][%d]xfade=transition=fade:duration=%g:offset=%g[%s]"
-                     % (label, step, FADE_SECONDS, offset, nxt))
-        label = nxt
-    run(["ffmpeg", "-v", "error", "-y"] + inputs +
-        ["-filter_complex", ";".join(graph),
-         "-map", "[%s]" % label,
-         "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-         "-an", out_path])
-
-
-def chord_tone(freqs):
-    """One chord as a sum of three soft sines."""
-    parts = ["sin(2*PI*%.2f*t)" % f for f in freqs]
-    return "0.10*(%s)" % "+".join(parts)
-
-
-def pad_expression():
-    """Am-F-C-G across the video, with a slow shimmer above."""
-    tones = [chord_tone(freqs) for freqs in CHORDS]
-    expr = tones[-1]
-    for idx in range(len(CHORDS) - 2, -1, -1):
-        edge = (idx + 1) * CHORD_SECONDS
-        expr = "if(lt(t,%.2f),%s,%s)" % (edge, tones[idx], expr)
-    shimmer = "0.03*sin(2*PI*880*t)*(0.5+0.5*sin(2*PI*0.3*t))"
-    swell = "(0.85+0.15*sin(2*PI*0.05*t))"
-    return "(%s+%s)*%s" % (expr, shimmer, swell)
+def render_shot(still, move, out_path):
+    """Render one still into a 7-second segment with its Ken Burns move."""
+    frames = int(SHOT_SECONDS * FPS)
+    run([
+        "ffmpeg", "-v", "error", "-y",
+        "-i", still,
+        "-vf", ken_burns(move, frames),
+        "-frames:v", str(frames),
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-preset", "medium", "-crf", "18",
+        out_path,
+    ])
 
 
 def render_pad(out_path):
-    """Synthesise the 49-second pad to an AAC file."""
-    source = "aevalsrc='%s':s=44100:d=%.3f" % (pad_expression(), TOTAL_SECONDS)
-    run(["ffmpeg", "-v", "error", "-y",
-         "-f", "lavfi", "-i", source,
-         "-af", "afade=t=in:st=0:d=2,afade=t=out:st=%.3f:d=2" % (TOTAL_SECONDS - 2),
-         "-c:a", "aac", "-b:a", "128k", out_path])
+    """Render the original synth pad: Am-F-C-G sine stacks + shimmer."""
+    def channel(detune):
+        parts = []
+        for index, freqs in enumerate(CHORDS):
+            start = index * CHORD_SECONDS
+            end = (index + 1) * CHORD_SECONDS
+            gate = "between(t,%.3f,%.3f)" % (start, end)
+            stack = "+".join(
+                "0.20*sin(2*PI*%.2f*t)" % (freq * detune)
+                for freq in freqs
+            )
+            parts.append("%s*(%s)" % (gate, stack))
+        shimmer = (
+            "0.05*sin(2*PI*880*t)*(0.5+0.5*sin(2*PI*0.5*t))"
+            "+0.03*sin(2*PI*1320*t)"
+        )
+        envelope = "min(t/2,1)*min((%.3f-t)/3,1)" % TOTAL_SECONDS
+        return "%s*(%s+%s)" % (envelope, "+".join(parts), shimmer)
+
+    exprs = channel(1.0) + "|" + channel(1.002)
+    run([
+        "ffmpeg", "-v", "error", "-y",
+        "-f", "lavfi", "-i",
+        "aevalsrc='%s':s=44100:d=%.3f" % (exprs, TOTAL_SECONDS),
+        "-ac", "2",
+        out_path,
+    ])
 
 
-def make_sheet(video_path, scratch):
-    """Run the brief's sheet commands; return the sheet path."""
-    os.symlink(video_path, os.path.join(scratch, "video.mp4"))
-    run(["bash", "-c", SHEET_SCRIPT], cwd=scratch)
-    return os.path.join(scratch, "keyframes.jpg")
+def crossfade_and_mux(segments, pad_wav, out_path):
+    """Join the shots with 1 s crossfades and mux the pad as AAC audio."""
+    argv = ["ffmpeg", "-v", "error", "-y"]
+    for segment in segments:
+        argv += ["-i", segment]
+    argv += ["-i", pad_wav]
+
+    graph = []
+    label = "0:v"
+    offset = 0.0
+    for index in range(1, NUM_SHOTS):
+        offset = index * (SHOT_SECONDS - XFADE_SECONDS)
+        nxt = "x%d" % index if index < NUM_SHOTS - 1 else "vout"
+        graph.append(
+            "[%s][%d:v]xfade=transition=fade:duration=%.1f:offset=%.1f[%s]"
+            % (label, index, XFADE_SECONDS, offset, nxt)
+        )
+        label = nxt
+    argv += [
+        "-filter_complex", ";".join(graph),
+        "-map", "[vout]", "-map", "%d:a" % NUM_SHOTS,
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-preset", "medium", "-crf", "18",
+        "-c:a", "aac", "-b:a", "192k",
+        "-t", "%.3f" % TOTAL_SECONDS,
+        out_path,
+    ]
+    run(argv)
+
+
+def make_sheet(video_path, workdir):
+    """Make keyframes.jpg with the brief's exact ffmpeg/ffprobe/awk
+    commands, run inside the temp dir so the still-*.png intermediates
+    never touch the repository. Returns the sheet's path in workdir."""
+    script = (
+        'D=$(ffprobe -v error -show_entries format=duration '
+        '-of csv=p=0 "%s")\n'
+        'for i in 0 1 2 3 4 5 6 7; do\n'
+        '  T=$(awk -v i=$i -v d="$D" '
+        '\'BEGIN { printf "%%.3f", (i + 0.5) * d / 8 }\')\n'
+        '  ffmpeg -v error -y -ss "$T" -i "%s" -frames:v 1 \\\n'
+        '    -vf "scale=248:441:force_original_aspect_ratio=decrease,'
+        'pad=248:441:(ow-iw)/2:(oh-ih)/2:black" still-$i.png\n'
+        'done\n'
+        'ffmpeg -v error -y -i still-%%d.png '
+        '-vf "tile=4x2:padding=4:color=black" -frames:v 1 -q:v 3 '
+        'keyframes.jpg\n'
+    ) % (video_path, video_path)
+    print("+ <brief sheet commands>")
+    subprocess.run(["bash", "-c", script], check=True, cwd=workdir)
+    sheet = os.path.join(workdir, "keyframes.jpg")
+    if os.path.getsize(sheet) > MAX_SHEET_BYTES:
+        # The brief's own fallback: rebuild the tile at lower quality.
+        run([
+            "ffmpeg", "-v", "error", "-y", "-i", "still-%d.png",
+            "-vf", "tile=4x2:padding=4:color=black",
+            "-frames:v", "1", "-q:v", "8", sheet,
+        ], cwd=workdir)
+    return sheet
 
 
 def probe(path):
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries",
-         "format=duration,size:stream=width,height,codec_name,codec_type",
-         "-of", "json", path],
-        check=True, capture_output=True, text=True)
-    return json.loads(out.stdout)
+    """Return (duration, width, height, video codec, audio codec)."""
+    out = subprocess.run([
+        "ffprobe", "-v", "error",
+        "-show_entries",
+        "format=duration:stream=codec_type,codec_name,width,height",
+        "-of", "json", path,
+    ], check=True, capture_output=True, text=True).stdout
+    info = json.loads(out)
+    video = next(s for s in info["streams"] if s["codec_type"] == "video")
+    audio = next(s for s in info["streams"] if s["codec_type"] == "audio")
+    return (
+        float(info["format"]["duration"]),
+        int(video["width"]), int(video["height"]),
+        video["codec_name"], audio["codec_name"],
+    )
 
 
 def main():
-    video_path = os.path.join(HERE, "video.mp4")
-    sheet_path = os.path.join(HERE, "keyframes.jpg")
-    with tempfile.TemporaryDirectory(prefix="astral-build-") as scratch:
-        clips = render_shots(scratch)
-        silent = os.path.join(scratch, "silent.mp4")
-        join_shots(clips, silent)
-        pad = os.path.join(scratch, "pad.m4a")
-        render_pad(pad)
-        run(["ffmpeg", "-v", "error", "-y",
-             "-i", silent, "-i", pad,
-             "-map", "0:v", "-map", "1:a",
-             "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
-             "-shortest", video_path])
-        sheet = make_sheet(video_path, scratch)
-        if os.path.getsize(sheet) > 1_048_576:
-            print("sheet over 1 MiB; the gate would refuse it", file=sys.stderr)
+    here = os.path.dirname(os.path.abspath(__file__))
+    assets = os.path.join(here, "assets")
+    video_path = os.path.join(here, "video.mp4")
+    sheet_path = os.path.join(here, "keyframes.jpg")
+
+    stills = [os.path.join(assets, "still-%d.webp" % i)
+              for i in range(NUM_SHOTS)]
+    for still in stills:
+        if not os.path.isfile(still):
+            print("error: missing still %s" % still, file=sys.stderr)
             raise SystemExit(1)
-        # shutil.move, not os.replace: the scratch dir may live on
-        # another filesystem than the repository (e.g. /tmp vs /home).
+
+    with tempfile.TemporaryDirectory(prefix="astral-age-") as workdir:
+        segments = []
+        for index, still in enumerate(stills):
+            segment = os.path.join(workdir, "seg-%d.mp4" % index)
+            render_shot(still, MOVES[index % len(MOVES)], segment)
+            segments.append(segment)
+
+        pad_wav = os.path.join(workdir, "pad.wav")
+        render_pad(pad_wav)
+
+        crossfade_and_mux(segments, pad_wav, video_path)
+
+        # The sheet is built in the temp dir and moved (not renamed:
+        # the temp dir may sit on another filesystem) to the repo root.
+        sheet = make_sheet(video_path, workdir)
         shutil.move(sheet, sheet_path)
 
-    info = probe(video_path)
-    duration = float(info["format"]["duration"])
-    streams = {s.get("codec_type", "?"): s for s in info["streams"]}
-    print("video: %s %.3fs %dx%d %s+%s %d bytes"
-          % (video_path, duration,
-             streams["video"]["width"], streams["video"]["height"],
-             streams["video"]["codec_name"], streams["audio"]["codec_name"],
-             int(info["format"]["size"])))
-    sheet_info = probe(sheet_path)
-    stream = sheet_info["streams"][0]
-    print("sheet: %s %dx%d %d bytes"
-          % (sheet_path, stream["width"], stream["height"],
-             int(sheet_info["format"]["size"])))
+    duration, width, height, vcodec, acodec = probe(video_path)
+    video_bytes = os.path.getsize(video_path)
+    sheet_bytes = os.path.getsize(sheet_path)
+    print("video.mp4: %.3f s, %dx%d, %s+%s, %d bytes"
+          % (duration, width, height, vcodec, acodec, video_bytes))
+    print("keyframes.jpg: %d bytes" % sheet_bytes)
+    if video_bytes > MAX_VIDEO_BYTES:
+        print("error: video.mp4 is over 100 MiB", file=sys.stderr)
+        raise SystemExit(1)
+    if sheet_bytes > MAX_SHEET_BYTES:
+        print("error: keyframes.jpg is over 1 MiB", file=sys.stderr)
+        raise SystemExit(1)
+    print(video_path)
+    print(sheet_path)
 
 
 if __name__ == "__main__":

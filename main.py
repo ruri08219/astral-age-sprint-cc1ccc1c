@@ -1,25 +1,23 @@
 #!/usr/bin/env python3
-"""Astral Age Sprint — entry point.
+"""Astral Age Sprint entry runner.
 
-Takes the approved keyframes sheet (keyframes.jpg, produced by
-build_video.py from the eight stills) and places it in the output
-directory as entry.png, after checking it against the competition
-gate: a JPEG or PNG of at most 1024x1024 pixels and at most
-1,048,576 bytes. The placed file is read back and compared
-byte-for-byte with the source before its path is printed.
+Copies the keyframes sheet (keyframes.jpg, built by build_video.py) into
+the make.fun output directory as entry.png, after running the gate checks
+the brief requires: the sheet must exist, be non-empty, fit under 1 MiB,
+be a readable JPEG or PNG, and measure at most 1024x1024 px. The copy is
+verified by reading it back and comparing it byte-for-byte with the sheet.
 
-Standard library only. No network, no image libraries.
+Stdlib only. Usage: python3 main.py
 """
 
 import os
-import shutil
 import struct
 import sys
 
 MAX_BYTES = 1_048_576
-MAX_SIDE = 1024
-SOURCE_NAME = "keyframes.jpg"
-TARGET_NAME = "entry.png"
+MAX_DIMENSION = 1024
+SHEET_NAME = "keyframes.jpg"
+OUTPUT_NAME = "entry.png"
 
 
 def fail(message):
@@ -27,71 +25,93 @@ def fail(message):
     raise SystemExit(1)
 
 
-def read_dimensions(blob):
-    """Return (width, height) for a JPEG or PNG blob, else None."""
-    if blob[:8] == b"\x89PNG\r\n\x1a\n":
-        width, height = struct.unpack(">II", blob[16:24])
+def check_magic(data):
+    """Reject files whose first bytes match neither JPEG nor PNG.
+
+    Runs before dimension sniffing so a corrupt or wrong-format sheet
+    fails with a clear message instead of the generic sniffing error.
+    """
+    if data[:2] == b"\xff\xd8":
+        return
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return
+    fail(SHEET_NAME + " is not a JPEG or PNG file (bad magic bytes) "
+         "- run build_video.py to regenerate it")
+
+
+def sniff_dimensions(data):
+    """Return (width, height) for a JPEG or PNG byte string, else None.
+
+    PNG: 8-byte signature, then the IHDR chunk carries width and height
+    at offset 16. JPEG: scan segment markers for a Start Of Frame header
+    (SOF0/SOF1/SOF2), which carries height then width.
+    """
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        width, height = struct.unpack(">II", data[16:24])
         return width, height
-    if blob[:2] != b"\xff\xd8":
-        return None
-    pos = 2
-    while pos + 4 <= len(blob):
-        if blob[pos] != 0xFF:
-            return None
-        marker = blob[pos + 1]
-        if marker in (0xC0, 0xC1, 0xC2):  # start-of-frame: has size
-            height, width = struct.unpack(">HH", blob[pos + 5:pos + 9])
-            return width, height
-        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
-            pos += 2  # standalone marker, no length field
-            continue
-        if marker == 0xDA:  # start of scan: image data follows
-            return None
-        seg_len = struct.unpack(">H", blob[pos + 2:pos + 4])[0]
-        pos += 2 + seg_len
+    if data[:2] == b"\xff\xd8":
+        pos = 2
+        while pos + 9 < len(data):
+            if data[pos] != 0xFF:
+                break
+            marker = data[pos + 1]
+            if marker in (0xC0, 0xC1, 0xC2):
+                height, width = struct.unpack(">HH", data[pos + 5:pos + 9])
+                return width, height
+            if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+                pos += 2
+                continue
+            length = struct.unpack(">H", data[pos + 2:pos + 4])[0]
+            pos += 2 + length
     return None
 
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    source = os.path.join(here, SOURCE_NAME)
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    sheet = os.path.join(here, SHEET_NAME)
 
-    if not os.path.isfile(source):
-        fail("missing source sheet: " + source
-             + " — run build_video.py first to regenerate keyframes.jpg")
-    size = os.path.getsize(source)
+    if not os.path.isfile(sheet):
+        fail(SHEET_NAME + " is missing - run build_video.py to regenerate it")
+
+    size = os.path.getsize(sheet)
     if size == 0:
-        fail("sheet is empty (0 bytes): " + source
-             + " — delete it and run build_video.py to regenerate it")
+        fail(SHEET_NAME + " is empty (0 bytes) - run build_video.py "
+             "to regenerate it")
     if size > MAX_BYTES:
-        fail("sheet is %d bytes, over the %d byte limit" % (size, MAX_BYTES))
+        fail("%s is %d bytes, over the %d-byte gate limit"
+             % (SHEET_NAME, size, MAX_BYTES))
 
-    with open(source, "rb") as handle:
-        blob = handle.read()
-    if len(blob) != size:
-        fail("short read: got %d of %d bytes from %s"
-             % (len(blob), size, source))
-    dims = read_dimensions(blob)
+    with open(sheet, "rb") as handle:
+        data = handle.read()
+    if len(data) != size:
+        fail("short read on %s: read %d of %d bytes"
+             % (SHEET_NAME, len(data), size))
+
+    check_magic(data)
+    dims = sniff_dimensions(data)
     if dims is None:
-        fail("sheet is neither a readable JPEG nor a PNG")
+        fail(SHEET_NAME + " is neither a readable JPEG nor a PNG")
     width, height = dims
-    if width <= 0 or height <= 0:
-        fail("sheet header reports invalid dimensions %dx%d"
-             % (width, height))
-    if width > MAX_SIDE or height > MAX_SIDE:
-        fail("sheet is %dx%d, over the %dx%d limit"
-             % (width, height, MAX_SIDE, MAX_SIDE))
+    if width == 0 or height == 0:
+        fail("%s has a zero dimension (%dx%d)"
+             % (SHEET_NAME, width, height))
+    if width > MAX_DIMENSION or height > MAX_DIMENSION:
+        fail("%s is %dx%d, over the %dx%d gate limit"
+             % (SHEET_NAME, width, height, MAX_DIMENSION, MAX_DIMENSION))
 
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
     os.makedirs(out_dir, exist_ok=True)
-    target = os.path.join(out_dir, TARGET_NAME)
-    shutil.copyfile(source, target)
+    out_path = os.path.join(out_dir, OUTPUT_NAME)
+    with open(out_path, "wb") as handle:
+        handle.write(data)
 
-    with open(target, "rb") as handle:
-        placed = handle.read()
-    if placed != blob:
-        fail("read-back mismatch: placed entry differs from the sheet")
-    print(target)
+    with open(out_path, "rb") as handle:
+        copied = handle.read()
+    if copied != data:
+        fail("read-back check failed: %s differs from %s"
+             % (out_path, SHEET_NAME))
+
+    print(out_path)
 
 
 if __name__ == "__main__":
