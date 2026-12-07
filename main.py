@@ -1,63 +1,90 @@
 #!/usr/bin/env python3
-"""Astral Age Sprint: One Minute of Star Magic — make.fun entry.
+"""Astral Age Sprint — entry point.
 
-Copies keyframes.jpg (the sheet of 8 stills taken from video.mp4 with the
-brief's exact ffmpeg/ffprobe/awk commands) to /output/entry.png and prints
-that path.
+Takes the approved keyframes sheet (keyframes.jpg, produced by
+build_video.py from the eight stills) and places it in the output
+directory as entry.png, after checking it against the competition
+gate: a JPEG or PNG of at most 1024x1024 pixels and at most
+1,048,576 bytes. The placed file is read back and compared
+byte-for-byte with the source before its path is printed.
 
-The gate takes /output/entry.png as a JPEG (or a PNG) of at most 1024 by
-1024 pixels and 1,048,576 bytes (1 MiB), so the sheet is validated (exists,
-under the byte cap, and starts with a JPEG or PNG magic) before anything is
-written, and read back after writing to prove the file holds exactly the
-sheet. Only the standard library is used.
+Standard library only. No network, no image libraries.
 """
+
 import os
 import shutil
+import struct
 import sys
 
 MAX_BYTES = 1_048_576
-JPEG_MAGIC = b"\xff\xd8\xff"
-PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+MAX_SIDE = 1024
+SOURCE_NAME = "keyframes.jpg"
+TARGET_NAME = "entry.png"
 
 
 def fail(message):
-    sys.exit("entry.png gate: " + message)
+    print("error: " + message, file=sys.stderr)
+    raise SystemExit(1)
 
 
-def validate_sheet(path):
-    if not os.path.isfile(path):
-        fail("keyframes.jpg missing next to main.py")
-    size = os.path.getsize(path)
-    if size == 0:
-        fail("keyframes.jpg is empty")
-    if size > MAX_BYTES:
-        fail("keyframes.jpg is %d bytes, over the 1 MiB gate" % size)
-    with open(path, "rb") as f:
-        head = f.read(8)
-    if not (head.startswith(JPEG_MAGIC) or head.startswith(PNG_MAGIC)):
-        fail("keyframes.jpg is neither JPEG nor PNG")
+def read_dimensions(blob):
+    """Return (width, height) for a JPEG or PNG blob, else None."""
+    if blob[:8] == b"\x89PNG\r\n\x1a\n":
+        width, height = struct.unpack(">II", blob[16:24])
+        return width, height
+    if blob[:2] != b"\xff\xd8":
+        return None
+    pos = 2
+    while pos + 4 <= len(blob):
+        if blob[pos] != 0xFF:
+            return None
+        marker = blob[pos + 1]
+        if marker in (0xC0, 0xC1, 0xC2):  # start-of-frame: has size
+            height, width = struct.unpack(">HH", blob[pos + 5:pos + 9])
+            return width, height
+        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+            pos += 2  # standalone marker, no length field
+            continue
+        if marker == 0xDA:  # start of scan: image data follows
+            return None
+        seg_len = struct.unpack(">H", blob[pos + 2:pos + 4])[0]
+        pos += 2 + seg_len
+    return None
 
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    sheet = os.path.join(here, "keyframes.jpg")
-    validate_sheet(sheet)
+    source = os.path.join(here, SOURCE_NAME)
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
 
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    if not os.path.isfile(source):
+        fail("missing source sheet: " + source)
+    size = os.path.getsize(source)
+    if size > MAX_BYTES:
+        fail("sheet is %d bytes, over the %d byte limit" % (size, MAX_BYTES))
+
+    with open(source, "rb") as handle:
+        blob = handle.read()
+    dims = read_dimensions(blob)
+    if dims is None:
+        fail("sheet is neither a readable JPEG nor a PNG")
+    width, height = dims
+    if width <= 0 or height <= 0:
+        fail("sheet header reports invalid dimensions %dx%d"
+             % (width, height))
+    if width > MAX_SIDE or height > MAX_SIDE:
+        fail("sheet is %dx%d, over the %dx%d limit"
+             % (width, height, MAX_SIDE, MAX_SIDE))
+
     os.makedirs(out_dir, exist_ok=True)
-    out = os.path.join(out_dir, "entry.png")
-    tmp = out + ".tmp"
-    shutil.copyfile(sheet, tmp)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, out)
+    target = os.path.join(out_dir, TARGET_NAME)
+    shutil.copyfile(source, target)
 
-    with open(sheet, "rb") as f:
-        want = f.read()
-    with open(out, "rb") as f:
-        got = f.read()
-    if got != want:
-        fail("read-back mismatch: entry.png does not hold keyframes.jpg")
-    print(out)
+    with open(target, "rb") as handle:
+        placed = handle.read()
+    if placed != blob:
+        fail("read-back mismatch: placed entry differs from the sheet")
+    print(target)
 
 
 if __name__ == "__main__":
